@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Annotation, ClKind, DocPath, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkTag, Outline, OutlineNode, Placed, Point, StoryRef, Target,
+    XyzDestination, krilla, write,
+};
 
 impl Exporter<'_> {
     /// Where a bookmark is: (output page, x, y) — the page and line its start lands on, which
@@ -14,7 +17,7 @@ impl Exporter<'_> {
         });
         let pos = exact.get(name).or_else(|| folded.get(&name.to_ascii_lowercase()))?.clone();
         if let Some(c) = self.lay.caret(&pos)
-            && let Some(out) = self.out_index.get(&c.page)
+            && let Some((out, fit)) = self.out_index.get(&c.page)
         {
             // The left edge of the paragraph's piece on that page, at the top of the line.
             let x = self
@@ -29,7 +32,7 @@ impl Exporter<'_> {
                     _ => None,
                 })
                 .unwrap_or(c.x);
-            let (x, y) = self.lay.pages.get(c.page).map(|p| Fit::of(p, self.opts.paper).point(x, c.top)).unwrap_or((x, c.top));
+            let (x, y) = fit.point(x, c.top);
             return Some((*out, x, y));
         }
         self.locate(pos.story, &pos.path)
@@ -39,10 +42,10 @@ impl Exporter<'_> {
     fn locate(&self, story: StoryRef, path: &DocPath) -> Option<(usize, f32, f32)> {
         let places = self.lay.index.get(&(story, path.clone()))?;
         for (pi, ii) in places {
-            let Some(out) = self.out_index.get(pi) else { continue };
+            let Some((out, fit)) = self.out_index.get(pi) else { continue };
             let Some(page) = self.lay.pages.get(*pi) else { continue };
             let (x, y) = match page.items.get(*ii) {
-                Some(Placed::Lines { x, y, .. }) => Fit::of(page, self.opts.paper).point(*x, *y),
+                Some(Placed::Lines { x, y, .. }) => fit.point(*x, *y),
                 _ => (0.0, 0.0),
             };
             return Some((*out, x, y));
@@ -50,24 +53,26 @@ impl Exporter<'_> {
         None
     }
 
-    pub(crate) fn annotations(&self, fit: Fit) -> Vec<Annotation> {
+    pub(super) fn link_target(&self, target: &str) -> Option<Target> {
+        if let Some(name) = target.strip_prefix('#') {
+            self.bookmark(name).map(|(page, x, y)| Target::Destination(XyzDestination::new(page, Point::from_xy(x, y)).into()))
+        } else {
+            // Unsafe targets (javascript:, file:, shares, other schemes) get no link; the text stays.
+            write::uri_target(target)
+        }
+    }
+
+    pub(crate) fn annotations(&self, fit: Fit) -> Vec<(Annotation, LinkTag)> {
         let mut v = Vec::new();
-        for (x0, y0, x1, y1, target) in &self.links {
-            let ((x0, y0), (x1, y1)) = (fit.point(*x0, *y0), fit.point(*x1, *y1));
+        for link in &self.links {
+            let ((x0, y0), (x1, y1)) = (fit.point(link.x0, link.y0), fit.point(link.x1, link.y1));
             let Some(rect) = krilla::geom::Rect::from_ltrb(x0, y0, x1, y1) else { continue };
-            let t = if let Some(name) = target.strip_prefix('#') {
-                match self.bookmark(name) {
-                    Some((page, x, y)) => Target::Destination(XyzDestination::new(page, Point::from_xy(x, y)).into()),
-                    None => continue,
-                }
-            } else {
-                // Unsafe targets (javascript:, file:, shares, other schemes) get no link; the text stays.
-                match write::uri_target(target) {
-                    Some(t) => t,
-                    None => continue,
-                }
+            let Some(t) = self.link_target(&link.target) else { continue };
+            let tag = match link.tag {
+                Some((para, child)) => LinkTag::Group { para, child, at: link.at },
+                None => LinkTag::Standalone(link.at),
             };
-            v.push(Annotation::new_link(LinkAnnotation::new(rect, t), Some(target.clone())));
+            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), tag));
         }
         v
     }
@@ -75,7 +80,8 @@ impl Exporter<'_> {
     /// The outline from body headings (outline levels 1–9) on the exported pages.
     pub(crate) fn outline(&self, pages: &[usize]) -> Option<Outline> {
         let mut flat: Vec<(u8, String, usize, f32, f32)> = Vec::new();
-        for (out, pi) in pages.iter().enumerate() {
+        for pi in pages {
+            let Some((out, fit)) = self.out_index.get(pi) else { continue };
             let Some(page) = self.lay.pages.get(*pi) else { continue };
             for it in &page.items {
                 let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, y, .. } = it else { continue };
@@ -102,8 +108,8 @@ impl Exporter<'_> {
                 if title.is_empty() {
                     continue;
                 }
-                let (x, y) = Fit::of(page, self.opts.paper).point(*x, *y + line.top - piece.top);
-                flat.push((level.min(8), title, out, x, y));
+                let (x, y) = fit.point(*x, *y + line.top - piece.top);
+                flat.push((level.min(8), title, *out, x, y));
             }
         }
         if flat.is_empty() {

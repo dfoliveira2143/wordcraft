@@ -1,7 +1,10 @@
 //! Caret movement and selection.
 
 use serde_json::Value;
-use wordcraft_doc::{Pos, StoryRef};
+use wordcraft_doc::math_edit::MathPos;
+use wordcraft_doc::para::OBJ;
+use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
+use wordcraft_layout::ViewMode;
 
 use super::{parse_pos, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -50,7 +53,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("caret.set", "Set Caret", "Navigation", set)
             .params(r#"{"pos": Pos, "extend"?: bool} | {"page": n, "x": pt, "y": pt}"#)
             .pure(),
-        CommandSpec::new("select.all", "Select All", "Home › Editing › Select", select_all).key("Mod+A").pure(),
+        CommandSpec::new("select.all", "Select All", "Home › Editing › Select", select_all)
+            .key("Mod+A")
+            .params(r#"{"whole"?: bool (default true: select the whole story; false: grow through the cell, row and table first)}"#)
+            .pure(),
         CommandSpec::new("select.range", "Select Range", "Navigation", select_range).params(r#"{"anchor": Pos, "focus": Pos}"#).pure(),
         CommandSpec::new("select.word", "Select Word", "Navigation", select_word).pure(),
         CommandSpec::new("select.sentence", "Select Sentence", "Navigation", select_sentence).pure(),
@@ -67,6 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             sel_result(s)
         })
         .key("Escape")
+        .params(r#"{"end"?: bool (default false: collapse to the start; true: to the end)}"#)
         .pure(),
     ]
 }
@@ -106,7 +113,8 @@ fn bidi_para(s: &Session) -> bool {
 
 /// Left/Right: with a selection and no Shift, collapse to its edge.
 fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
-    if !extend(v) && !s.sel.is_collapsed() {
+    let ext = extend(v);
+    if !ext && !s.sel.is_collapsed() {
         let (a, b) = s.sel.ordered();
         // The left edge of a selection in right-to-left text is its logical end.
         let to_start = is_left != rtl_para(s);
@@ -117,7 +125,36 @@ fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     if bidi_para(s) {
         return visual_lr(s, v, is_left);
     }
-    mv(s, v, if is_left { left } else { right })
+    let from = s.sel.focus.clone();
+    // Equation entry and the grapheme step start at the same visible edge.
+    let hidden = s.layout_hides_deleted(from.story);
+    let edge = logical_edge(s, &from, is_left, hidden);
+    if !ext
+        && !s.math_left
+        && let Some(r) = into_equation(s, &from, edge, is_left, hidden)
+    {
+        return r;
+    }
+    s.goal_x = None;
+    let to = step_from_edge(s, &from, edge, is_left);
+    apply(s, to, ext);
+    sel_result(s)
+}
+
+/// Left/Right onto an equation opens it, at its end from the right and at its start from the
+/// left, as in Word (#4138). Leaving it puts the caret on the far side, so the same arrow then
+/// moves on instead of going back in. A caret.left/right that itself left an equation (sent
+/// while editing one) moves on too.
+fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool, hidden: wordcraft_layout::HideDeleted) -> Option<CmdResult> {
+    let off = if is_left { edge.checked_sub(OBJ.len_utf8())? } else { edge };
+    let para = s.doc.para_at(from)?;
+    if !matches!(para.object_at(off), Some(InlineObject::Equation { .. })) || (hidden.any() && hidden.hides(&s.doc, para.props_of_char(off).del)) {
+        return None;
+    }
+    s.sel = Selection::caret(Pos { off, ..from.clone() });
+    s.goal_x = None;
+    s.pending = None;
+    Some(super::equation::edit_at(s, (!is_left).then(MathPos::default)))
 }
 
 /// Left/Right in bidirectional text: one caret position to the left or right on the screen.
@@ -133,62 +170,103 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         Some(wordcraft_layout::VisualStep::Edge { start, stop, last_line, rtl }) => {
             let at = |off| Pos { off, ..from.clone() };
             if is_left != rtl {
-                match s.doc.para_at(&from) {
-                    Some(para) if start > 0 => at(para.prev_boundary(start)),
-                    _ => left(s, &at(0)),
-                }
+                logical_step(s, &at(start), true)
             } else if !last_line {
                 at(stop)
             } else {
                 let len = s.doc.para_at(&from).map_or(stop, |p| p.len());
-                right(s, &at(len))
+                logical_step(s, &at(len), false)
             }
         }
-        None if is_left => left(s, &from),
-        None => right(s, &from),
+        None => logical_step(s, &from, is_left),
     };
     apply(s, to, ext);
     sel_result(s)
 }
 
-fn left(s: &mut Session, p: &Pos) -> Pos {
-    if let Some(para) = s.doc.para_at(p)
-        && p.off > 0
-    {
-        return Pos { off: para.prev_boundary(p.off), ..p.clone() };
+/// The two ends of a hidden deletion share a caret position. Cross the hidden
+/// span before taking the normal grapheme step, including adjacent deletions.
+fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool, hides: impl Fn(Option<u32>) -> bool) -> usize {
+    // At a run boundary, inspect the byte on the side the caret is moving toward.
+    let Some(byte) = off.checked_sub(usize::from(is_left)).filter(|&byte| byte < para.len()) else { return off };
+    // Runs store lengths, so find the containing run from the nearer end of the paragraph.
+    let found = if byte < para.len() / 2 {
+        para.run_ranges().enumerate().find_map(|(i, (range, _))| range.contains(&byte).then_some((i, range)))
+    } else {
+        let mut end = para.len();
+        para.runs.iter().enumerate().rev().find_map(|(i, run)| {
+            let range = end - run.len..end;
+            end = range.start;
+            range.contains(&byte).then_some((i, range))
+        })
+    };
+    let Some((i, range)) = found else { return off };
+    if !hides(para.runs[i].props.del) {
+        return off;
     }
-    match s.doc.prev_para(p.story, &p.path) {
-        Some(q) => {
-            let off = s.doc.para(p.story, &q).map(|x| x.len()).unwrap_or(0);
-            Pos { story: p.story, path: q, off }
-        }
-        None => p.clone(),
+    if is_left {
+        range.start - para.runs[..i].iter().rev().take_while(|run| hides(run.props.del)).map(|run| run.len).sum::<usize>()
+    } else {
+        range.end + para.runs[i + 1..].iter().take_while(|run| hides(run.props.del)).map(|run| run.len).sum::<usize>()
     }
 }
 
-fn right(s: &mut Session, p: &Pos) -> Pos {
-    if let Some(para) = s.doc.para_at(p)
-        && p.off < para.len()
+fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: wordcraft_layout::HideDeleted) -> usize {
+    if hidden.any()
+        && let Some(para) = s.doc.para_at(from)
     {
-        return Pos { off: para.next_boundary(p.off), ..p.clone() };
+        return hidden_deletion_edge(para, from.off, is_left, |del| hidden.hides(&s.doc, del));
     }
-    match s.doc.next_para(p.story, &p.path) {
-        Some(q) => Pos { story: p.story, path: q, off: 0 },
-        None => p.clone(),
+    from.off
+}
+
+fn logical_step(s: &Session, from: &Pos, is_left: bool) -> Pos {
+    let edge = logical_edge(s, from, is_left, s.layout_hides_deleted(from.story));
+    step_from_edge(s, from, edge, is_left)
+}
+
+fn step_from_edge(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Pos {
+    if let Some(para) = s.doc.para_at(from) {
+        if is_left && edge > 0 {
+            return Pos { off: para.prev_boundary(edge), ..from.clone() };
+        }
+        if !is_left && edge < para.len() {
+            return Pos { off: para.next_boundary(edge), ..from.clone() };
+        }
     }
+    step_to_neighbor(s, from, is_left, !s.view.show_markup)
+}
+
+fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) -> Pos {
+    let story = from.story;
+    let neighbor = if is_left { s.doc.prev_para(story, &from.path) } else { s.doc.next_para(story, &from.path) };
+    let Some(mut path) = neighbor else { return from.clone() };
+    // Layout collapses a wholly deleted paragraph in No Markup. A surviving mark still gives
+    // even a paragraph without visible text a caret stop.
+    let deleted = |path: &Path| s.doc.para(story, path).is_some_and(|p| p.mark.del.is_some() && p.runs.iter().all(|r| r.props.del.is_some()));
+    if skip_deleted && deleted(&path) {
+        // Get the story's paths once for the rest of the walk, even across many deleted paragraphs.
+        let paths = s.doc.para_paths(story);
+        let Ok(i) = paths.binary_search(&path) else { return from.clone() };
+        let stop = if is_left { paths[..i].iter().rev().find(|p| !deleted(p)) } else { paths[i + 1..].iter().find(|p| !deleted(p)) };
+        let Some(stop) = stop else { return from.clone() };
+        path = stop.clone();
+    }
+    let off = if is_left { s.doc.para(story, &path).map_or(0, Paragraph::len) } else { 0 };
+    Pos { story, path, off }
 }
 
 fn word_left(s: &mut Session, p: &Pos) -> Pos {
     match s.doc.para_at(p) {
         Some(para) if p.off > 0 => Pos { off: para.word_start(p.off), ..p.clone() },
-        _ => left(s, p),
+        _ => step_to_neighbor(s, p, true, false),
     }
 }
 
 fn word_right(s: &mut Session, p: &Pos) -> Pos {
     match s.doc.para_at(p) {
         Some(para) if p.off < para.len() => Pos { off: para.word_end(p.off), ..p.clone() },
-        _ => right(s, p),
+        _ => step_to_neighbor(s, p, false, false),
     }
 }
 
@@ -254,16 +332,44 @@ fn line(s: &mut Session, v: &Value, home: bool) -> CmdResult {
     sel_result(s)
 }
 
+/// Page Up (`dir < 0`) / Page Down: the same place on the page before or after, or in the views
+/// that are one long page, the line a printed page's text above or below.
 fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     let ext = extend(v);
     let l = s.layout();
     let from = s.sel.focus.clone();
+    // Web Layout, Draft and Outline lay the document out as one long page (#5290).
+    if !s.view.read_mode && matches!(s.view.mode, ViewMode::Web | ViewMode::Draft | ViewMode::Outline) {
+        // A selection can end in text a collapsed outline heading hides: page from where it shows.
+        let at = if l.caret_on(&from, s.page_hint).is_none() { super::outline::shown_pos(s, &from, false) } else { None };
+        let at = at.unwrap_or_else(|| from.clone());
+        let Some(c) = l.caret_on(&at, s.page_hint) else { return sel_result(s) };
+        let page_h = l.pages.get(c.page).map_or(0.0, |p| p.h);
+        let y = (c.top + 1.0 + dir as f32 * page_step(s, &at)).min(page_h).max(0.0);
+        let to = l.line_toward(&at, s.page_hint, c.x, y, dir).unwrap_or(from);
+        apply(s, to, ext);
+        return sel_result(s);
+    }
     let Some(c) = l.caret_on(&from, s.page_hint) else { return sel_result(s) };
     let np = if dir < 0 { c.page.saturating_sub(1) } else { (c.page + 1).min(l.pages.len().saturating_sub(1)) };
-    let to = l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from);
+    let to = if np == c.page {
+        if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
+    } else {
+        l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from)
+    };
     s.page_hint = np;
     apply(s, to, ext);
     sel_result(s)
+}
+
+/// How far Page Up/Down move in the continuous views: the height of the text area of the
+/// section `at` is in (the first section when `at` isn't in the body), at least an inch.
+fn page_step(s: &Session, at: &Pos) -> f32 {
+    let block = if at.story == StoryRef::Body { at.path.0.first().map_or(0, |&i| i as usize) } else { 0 };
+    let sections = s.doc.sections();
+    let sect = sections.iter().find(|(end, _)| *end >= block).or(sections.last()).map(|(_, p)| *p);
+    let body = sect.map_or(0.0, |p| p.page_h - p.margin_top.abs() - p.margin_bottom.abs());
+    if body.is_finite() { body.max(72.0) } else { 72.0 }
 }
 
 fn set(s: &mut Session, v: &Value) -> CmdResult {
@@ -273,8 +379,9 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     } else if let (Some(pg), Some(x), Some(y)) = (p::u64(v, "page"), p::f32(v, "x"), p::f32(v, "y")) {
         let story = super::story_param(s, v);
         let l = s.layout();
-        s.page_hint = pg as usize;
-        l.hit(pg as usize, x, y, story).ok_or_else(|| CmdError::Params("no text on that page".into()))?
+        let page = usize::try_from(pg).unwrap_or(usize::MAX);
+        s.page_hint = page;
+        l.hit(page, x, y, story).ok_or_else(|| CmdError::Params("no text on that page".into()))?
     } else {
         return Err(CmdError::Params("`pos` or `page`/`x`/`y` required".into()));
     };
@@ -290,13 +397,14 @@ fn select_all(s: &mut Session, v: &Value) -> CmdResult {
         s.column_mode = false;
         return sel_result(s);
     }
-    if !p::bool(v, "whole").unwrap_or(false)
+    if !p::bool(v, "whole").unwrap_or(true)
         && let Some(r) = super::table::grow_select_all(s)
     {
         return r;
     }
     let st = s.sel.focus.story;
     s.sel = Selection { anchor: s.doc.start_of(st), focus: s.doc.end_of(st) };
+    s.pending = None;
     s.column = None;
     s.column_mode = false;
     sel_result(s)
@@ -306,6 +414,7 @@ fn select_range(s: &mut Session, v: &Value) -> CmdResult {
     let a = v.get("anchor").and_then(parse_pos).ok_or_else(|| CmdError::Params("bad `anchor`".into()))?;
     let b = v.get("focus").and_then(parse_pos).ok_or_else(|| CmdError::Params("bad `focus`".into()))?;
     s.sel = Selection { anchor: s.doc.clamp(&a), focus: s.doc.clamp(&b) };
+    s.pending = None;
     sel_result(s)
 }
 
@@ -366,6 +475,7 @@ fn select_unit(s: &mut Session, unit: Unit) -> CmdResult {
     if s.doc.para_at(&f).is_some() {
         let (a, b) = unit_range(s, &f, unit);
         s.sel = Selection { anchor: a, focus: b };
+        s.pending = None;
     }
     sel_result(s)
 }
@@ -447,7 +557,7 @@ fn drag_unit(s: &mut Session, v: &Value) -> CmdResult {
 /// Select the n-th occurrence of `text` in the body (agents: "select the word X").
 fn select_text(s: &mut Session, v: &Value) -> CmdResult {
     let needle = p::req_str(v, "text")?;
-    let n = p::u64(v, "occurrence").unwrap_or(1).max(1) as usize;
+    let n = p::u64(v, "occurrence").unwrap_or(1).max(1);
     if needle.is_empty() {
         return Err(CmdError::Params("`text` is empty".into()));
     }
@@ -460,6 +570,9 @@ fn select_text(s: &mut Session, v: &Value) -> CmdResult {
             if count == n {
                 s.sel =
                     Selection { anchor: Pos { story, path: path.clone(), off: i }, focus: Pos { story, path: path.clone(), off: i + needle.len() } };
+                // Formatting picked for the old caret doesn't carry over (as `select.word`): what
+                // replaces the selection takes its formatting.
+                s.pending = None;
                 return sel_result(s);
             }
         }

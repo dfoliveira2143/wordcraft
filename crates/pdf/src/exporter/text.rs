@@ -1,4 +1,16 @@
-use super::*;
+use super::{
+    Exporter, FaceRef, Fill, FillRule, KrillaGlyph, Point, Rect, Rgb, Stroke, Surface, Transform, baseline, cluster_ends, fill, glyph_id,
+    glyph_outlines, left_to_right, norm, ok, paint_of, rect_path, rgb, split_clusters, visual_order,
+};
+
+/// How a run of glyphs is painted: its colour, opacity and synthetic bold and italic.
+#[derive(Clone, Copy)]
+pub(super) struct GlyphPaint {
+    pub color: Rgb,
+    pub alpha: f32,
+    pub bold: bool,
+    pub italic: bool,
+}
 
 impl Exporter<'_> {
     /// Unicode text for each glyph: (text, per-glyph byte range). Glyphs and the run's text are
@@ -66,20 +78,16 @@ impl Exporter<'_> {
         (text.to_string(), ranges)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn glyphs(
         &mut self,
         s: &mut Surface,
         face: &FaceRef,
         size: f32,
         glyphs: &[(u32, f32, f32)],
-        color: Rgb,
-        alpha: f32,
-        bold: bool,
-        italic: bool,
-        text: &str,
-        known: &[std::ops::Range<usize>],
+        style: GlyphPaint,
+        (text, known): (&str, &[std::ops::Range<usize>]),
     ) {
+        let GlyphPaint { color, alpha, bold, italic } = style;
         if !size.is_finite() || size <= 0.0 || size > 5000.0 {
             return;
         }
@@ -118,7 +126,7 @@ impl Exporter<'_> {
                     Some((_, nx, _, _)) => (nx - x) / size,
                     None => face.advance(*g) as f32 / upem,
                 };
-                KrillaGlyph::new(GlyphId::new(*g), adv, 0.0, (y0 - y) / size, 0.0, r.clone(), None)
+                KrillaGlyph::new(glyph_id(*g), adv, 0.0, (y0 - y) / size, 0.0, r.clone(), None)
             })
             .collect();
         let pushed = italic;
@@ -150,35 +158,50 @@ impl Exporter<'_> {
         }
     }
 
+    /// Whether a link's `Link` group is still the last content of its paragraph, so more linked text
+    /// can join it without being read ahead of unlinked text drawn since. Untagged links always continue.
+    fn link_run_continues(&self, tag: Option<(usize, usize)>) -> bool {
+        match tag {
+            None => true,
+            Some((p, c)) => self.tags.get(p).is_some_and(|e| e.children.len() == c + 1),
+        }
+    }
+
     pub(super) fn link_rect(&mut self, face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], link: &str) {
         let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else { return };
         let adv = face.advance(last.0) as f32 * size / face.upem.max(1.0) as f32;
         let (x0, x1) = (first.1.min(last.1), first.1.max(last.1) + adv);
         let (y0, y1) = (first.2 - size * 0.85, first.2 + size * 0.25);
-        if ![x0, x1, y0, y1].iter().all(|v| ok(*v)) {
+        if ![x0, x1, y0, y1].iter().all(|v| ok(*v)) || x0 >= x1 || y0 >= y1 {
             return;
         }
+        if self.link_target(link).is_none() {
+            return;
+        }
+        let continues = self.links.last().is_some_and(|prev| prev.at == self.at && self.link_run_continues(prev.tag));
         if let Some(prev) = self.links.last_mut()
-            && prev.4 == link
-            && (prev.1 - y0).abs() < 0.5
-            && x0 - prev.2 < size
+            && prev.target == link
+            && (prev.y0 - y0).abs() < 0.5
+            && x0 - prev.x1 < size
+            && continues
         {
-            prev.0 = prev.0.min(x0);
-            prev.2 = prev.2.max(x1);
+            prev.x0 = prev.x0.min(x0);
+            prev.x1 = prev.x1.max(x1);
+            self.last_link = Some(self.links.len() - 1);
             return;
         }
         if self.links.len() < 10_000 {
-            self.links.push((x0, y0, x1, y1, link.to_string()));
+            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), tag: None, at: self.at });
+            self.last_link = Some(self.links.len() - 1);
         }
     }
 
     /// Draws a metafile text run as PDF text (outlines when the font cannot be embedded). `tf` maps
-    /// the run's own space (see [`PlacedItem::Text`]) to the page.
-    pub(crate) fn vector_text(&mut self, s: &mut Surface, t: &wordcraft_metafile::Text, tf: kurbo::Affine) {
-        let face = wordcraft_fonts::word::resolve(&t.font, t.bold, t.italic).face;
-        let shaped = wordcraft_fonts::shape(&face, &t.text, &[], |c| c);
+    /// its text space (`craft_metafile::Text::transform`) to the page.
+    pub(crate) fn vector_text(&mut self, s: &mut Surface, t: &craft_metafile::Text, tf: kurbo::Affine) {
+        let (face, shaped) = wordcraft_layout::metafile_text_run(t);
         let glyphs: Vec<_> = shaped.iter().map(|g| (g.cluster, f64::from(g.x_advance), f64::from(g.x_offset), f64::from(g.y_offset))).collect();
-        let Some(lay) = t.layout(face.upem, face.ascent, face.descent, &glyphs) else { return };
+        let Some(lay) = wordcraft_layout::layout_metafile_text(t, face.upem, face.ascent, face.descent, &glyphs) else { return };
         let font = self.font(&face);
         if font.is_none() && !self.outlined.contains(&face.id()) {
             return;
@@ -191,6 +214,15 @@ impl Exporter<'_> {
         let (paint, opacity) = paint_of(t.color);
         s.push_transform(&Transform::from_row(c[0], c[1], c[2], c[3], c[4], c[5]));
         s.set_stroke(None);
+        // An opaque background mode fills the character cells first.
+        if let Some(bg) = t.background {
+            let [x0, y0, x1, y1] = lay.cell.map(|v| v as f32);
+            if let Some(cell) = rect_path(&Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }) {
+                let (paint, opacity) = paint_of(bg);
+                s.set_fill(Some(Fill { paint: paint.into(), opacity, rule: FillRule::NonZero }));
+                s.draw_path(&cell);
+            }
+        }
         s.set_fill(Some(Fill { paint: paint.into(), opacity, rule: FillRule::NonZero }));
         match font {
             Some(font) => {
@@ -208,7 +240,7 @@ impl Exporter<'_> {
                             None => g.x_advance as f32 / upem,
                         };
                         let dy = lay.glyphs.get(i).map_or(0.0, |p| ((lay.baseline - p.1) / lay.em) as f32);
-                        KrillaGlyph::new(GlyphId::new(g.gid), adv, 0.0, dy, 0.0, start..end, None)
+                        KrillaGlyph::new(glyph_id(g.gid), adv, 0.0, dy, 0.0, start..end, None)
                     })
                     .collect();
                 let x0 = lay.glyphs.first().map_or(0.0, |p| p.0) as f32;
